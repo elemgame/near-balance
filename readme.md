@@ -35,16 +35,16 @@ Prices use Coinbase NEAR-USD
 ### Example
 
 ```bash
-near-balance elemgame.near
-Oct 31, 2026 15:40:39 UTC At block #222439918 2A9X7MpnJtQu88g4wQgKQpwes3eCeGD14SJC8o5dWJJr
+$ near-balance elemgame.near
+Dec 08, 2026 22:23:53 UTC At block #228172658 5iB37P28G6znHc9gvhrm7yZgEGAywSMwkZYr2THuFFG1
 
-3667.60172352 $NEAR Oct 31, 2026 15:40:39 UTC
+3488.27284252 $NEAR Dec 08, 2026 22:23:53 UTC
 
-Daily Gain  +0.4822 $NEAR
-Annual Gain +180.30 $NEAR
-APY         4.92%
+Daily Gain  +0.4236 $NEAR
+Annual Gain +158.07 $NEAR
+APY         4.53%
 
-~$15721 by $4.2864 close price at Oct 30, 2026 UTC on Coinbase
+~$10213 by $2.9277 close price at Dec 07, 2026 UTC on Coinbase
 ```
 
 See [contributing.md](contributing.md) for development and formulas

@@ -33,7 +33,9 @@ Daily Gain  = B * ((1 + R)^(1 / d) - 1)
 Annual Gain = B * ((1 + R)^(365 / d) - 1)
 ```
 
-Use the Modified Dietz approximation with complete NearBlocks receipt history between the pinned blocks, using `/receipts` filtered by execution dates, following every cursor to the terminal page and deduplicating receipt IDs
+Use the Modified Dietz approximation with complete NearBlocks receipt history between the pinned blocks, using `/receipts`, following opaque cursors to the terminal page with a limit of 100 pages and filtering the pinned block interval locally
+
+Recover missing transfer and call deposits through `EXPERIMENTAL_receipt`, verifying receipt identity, participants, action positions and amounts before calculating growth
 
 Count successful external transfers and attached call deposits, excluding self transfers, discovered staking pools, and system refunds
 

@@ -193,16 +193,39 @@ historical_block() {
     return 1
 }
 
+# Recover missing monetary amounts from the matching on-chain receipt
+complete_flow_receipt() {
+    local record="$1" payload response
+    if jq -e 'all(.actions[]; (.action != "TRANSFER" and .action != "FUNCTION_CALL") or .deposit != null)' <<< "$record" >/dev/null; then
+        printf '%s\n' "$record"
+        return 0
+    fi
+    payload=$(jq -c '{jsonrpc:"2.0",id:"near-balance",method:"EXPERIMENTAL_receipt",params:{receipt_id:.receipt_id}}' <<< "$record") || return 1
+    response=$(curl -fsS --connect-timeout 5 --max-time 20 "$BALANCE_RPC_URL" \
+        -H 'Content-Type: application/json' --data "$payload") || return 1
+    jq -ce --argjson row "$record" -f /dev/fd/3 3<<'JQ' <<< "$response"
+        .result | select(.receipt_id == $row.receipt_id and
+            .predecessor_id == $row.predecessor_account_id and .receiver_id == $row.receiver_account_id) |
+        .receipt.Action.actions | select(type == "array" and length == ($row.actions | length)) as $actions |
+        $row | .actions |= (to_entries | map(
+            .key as $index | .value |
+            if (.action == "TRANSFER" or .action == "FUNCTION_CALL") and .deposit == null then
+                (if .action == "TRANSFER" then "Transfer" else "FunctionCall" end) as $kind |
+                ($actions[$index][$kind].deposit | select(type == "string" and test("^[0-9]+$")) | tonumber |
+                    select(isfinite and . >= 0)) as $amount | .deposit = $amount
+            else . end)) |
+        select((.actions | length) == ($row.actions | length))
+JQ
+}
+
 # Read all receipts across the interval before adjusting returns for external transfers
 cash_flows() {
-    local cursor='' seen='' page rows next aggregate='[]' attempt after_date before_date
-    after_date=$(date -u -d "@$((OLD_TS - 86400))" +%F) || return 1
-    before_date=$(date -u -d "@$((CURRENT_TS + 86400))" +%F) || return 1
+    local cursor='' seen='' page rows next aggregate='[]' attempt record completed
+    local -a records
     for ((attempt=0; attempt<100; attempt++)); do
         page=$(curl -fsS --connect-timeout 5 --max-time 20 -G \
             "https://api.nearblocks.io/v1/account/$ACCOUNT_PATH/receipts" \
             --data-urlencode 'per_page=100' --data-urlencode 'order=desc' \
-            --data-urlencode "after_date=$after_date" --data-urlencode "before_date=$before_date" \
             --data-urlencode "cursor=$cursor") || return 1
         rows=$(jq -ce --arg account "$ACCOUNT" -f /dev/fd/3 3<<'JQ' <<< "$page"
             .txns | select(type == "array") |
@@ -218,11 +241,11 @@ cash_flows() {
                 all(.actions[];
                     (.action | type == "string") and
                     (if .action == "TRANSFER" or .action == "FUNCTION_CALL" then
-                        (.deposit | type == "number" and isfinite and . >= 0) else true end))))
+                        (.deposit == null or (.deposit | type == "number" and isfinite and . >= 0)) else true end))))
 JQ
         ) || return 1
         aggregate=$(printf '%s\n' "$aggregate" "$rows" | jq -cs 'add | unique_by(.receipt_id)') || return 1
-        next=$(printf '%s' "$page" | jq -er 'if .cursor == null then "" else .cursor | select(type == "string" and test("^[0-9]+$")) end') || return 1
+        next=$(printf '%s' "$page" | jq -er 'if .cursor == null then "" else .cursor | select(type == "string" and length > 0 and length <= 2048 and test("^[A-Za-z0-9_=/+-]+$")) end') || return 1
         if [[ "$rows" == "[]" && -n "$next" ]]; then return 1; fi
         if [[ -z "$next" ]]; then
             local -a flow_args=(--arg account "$ACCOUNT" --arg pools "$POOLS"
@@ -235,8 +258,18 @@ JQ
                     if any(.actions[]; .action == "DELETE_ACCOUNT") then error("Unsupported account deletion") else . end |
                     . as $receipt |
                     (if .predecessor_account_id == $account then .receiver_account_id else .predecessor_account_id end) as $other |
-                    select($other != $account and $other != "system" and ($internal | index($other) | not)) |
-                    .actions[] |
+                    select($other != $account and $other != "system" and ($internal | index($other) | not))]
+JQ
+            ) || return 1
+            completed=''
+            mapfile -t records < <(jq -c '.[]' <<< "$rows")
+            for record in "${records[@]}"; do
+                record=$(complete_flow_receipt "$record") || return 1
+                completed+="$record"$'\n'
+            done
+            aggregate=$(jq -s '.' <<< "$completed") || return 1
+            rows=$(jq -er "${flow_args[@]}" -f /dev/fd/3 3<<'JQ' <<< "$aggregate"
+                [.[] | . as $receipt | .actions[] |
                     select(.action == "TRANSFER" or .action == "FUNCTION_CALL") |
                     {amount: (.deposit / 1e24 * (if $receipt.receiver_account_id == $account then 1 else -1 end)),
                      time: ($receipt.receipt_block.block_timestamp / 1e9)}] |

@@ -7,7 +7,8 @@ set -eu
 if [[ "$*" == *api.nearblocks.io* ]]; then
     printf '%s\n' "$*" >> "$BATS_TEST_TMPDIR/flows.calls"
     [[ "${FLOW_FAILURE:-}" != 1 ]] || exit 28
-    if [[ "$*" == *cursor=123* ]]; then
+    [[ "$*" != *after_date=* && "$*" != *before_date=* ]] || exit 22
+    if [[ "$*" == *cursor=123* || "$*" == *cursor=eyJ* ]]; then
         printf '%s\n' "${FLOW_SECOND:-}"
     else
         if [[ -n "${FLOW_RESPONSE:-}" ]]; then
@@ -30,6 +31,12 @@ fi
 if [[ "$*" == *archival-rpc.mainnet.fastnear.com* ]]; then
     if [[ "${RPC_FAILURE:-}" == 1 ]]; then exit 1; fi
     while [[ "$1" != --data ]]; do shift; done
+    if [[ "$2" == *EXPERIMENTAL_receipt* ]]; then
+        printf '%s\n' "$2" >> "$BATS_TEST_TMPDIR/receipt.calls"
+        [[ "${RECEIPT_FAILURE:-}" != 1 ]] || exit 28
+        printf '%s\n' "${RECEIPT_RESPONSE:-null}"
+        exit
+    fi
     height=$(printf '%s' "$2" | jq -r '.params.block_id')
     printf '%s\n' "$height" >> "$BATS_TEST_TMPDIR/blocks.calls"
     if [[ "${SKIPPED_BLOCK:-}" == 1 && "$height" == 111192670 ]]; then
@@ -149,7 +156,7 @@ setup() {
     unset CURRENT_VALIDATOR OLD_VALIDATOR WRONG_OLD_BLOCK SKIPPED_BLOCK BLOCK_SECONDS NO_POOLS
     unset CONFIG_RPC CONFIG_READ_FAILURE CONFIG_WRITE_FAILURE NEAR_BALANCE_RPC_URL
     export HOME="$BATS_TEST_TMPDIR/home"
-    unset FLOW_RESPONSE FLOW_SECOND FLOW_FAILURE
+    unset FLOW_RESPONSE FLOW_SECOND FLOW_FAILURE RECEIPT_RESPONSE RECEIPT_FAILURE
     unset HISTORY_FAIL_COUNT
     SCRIPT="$BATS_TEST_DIRNAME/near-balance.sh"
 }
@@ -636,8 +643,8 @@ flow_response() {
     [[ "$output" == *'APY         0.00%'* ]]
     calls=$(cat "$BATS_TEST_TMPDIR/flows.calls")
     [[ "$calls" == *'/account/example.near/receipts'* ]]
-    [[ "$calls" == *'after_date=2026-09-29'* ]]
-    [[ "$calls" == *'before_date=2026-10-31'* ]]
+    [[ "$calls" != *after_date=* ]]
+    [[ "$calls" != *before_date=* ]]
 }
 
 @test "an old receipt cannot stop pagination before a delayed in range receipt" {
@@ -678,4 +685,86 @@ flow_response() {
         [ "$status" -eq 0 ]
         [[ "$output" == *'APY         0.00%'* ]]
     done
+}
+
+receipt_response() {
+    jq -cn '{result:{receipt_id:"receipt-one",predecessor_id:"example.near",receiver_id:"recipient.near",
+        receipt:{Action:{actions:[{Transfer:{deposit:"10000000000000000000000000"}}]}}}}'
+}
+
+@test "opaque receipt cursors are passed unchanged through pagination" {
+    seed_flow_history
+    export CURRENT_NATIVE=2.5
+    FLOW_RESPONSE=$(flow_response 10 example.near recipient.near | jq '.cursor="eyJpbmRleCI6MX0="')
+    FLOW_SECOND=$(flow_response 10 example.near recipient.near | jq 'del(.cursor)')
+    export FLOW_RESPONSE FLOW_SECOND
+    run bash "$SCRIPT" example.near
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'APY         0.00%'* ]]
+    [[ "$(cat "$BATS_TEST_TMPDIR/flows.calls")" == *'cursor=eyJpbmRleCI6MX0='* ]]
+}
+
+@test "missing transfer and call deposits are recovered from matching RPC receipts" {
+    seed_flow_history
+    export CURRENT_NATIVE=2.5
+    for kind in Transfer FunctionCall; do
+        FLOW_RESPONSE=$(flow_response 10 example.near recipient.near | jq --arg kind "$kind" '
+            .txns[0].actions_agg.deposit=999999999 | .txns[0].actions[0] |=
+            (.deposit=null | .action=(if $kind=="Transfer" then "TRANSFER" else "FUNCTION_CALL" end))')
+        RECEIPT_RESPONSE=$(receipt_response | jq --arg kind "$kind" '.result.receipt.Action.actions[0] |= {($kind): .Transfer}')
+        export FLOW_RESPONSE RECEIPT_RESPONSE
+        run bash "$SCRIPT" example.near
+        [ "$status" -eq 0 ]
+        [[ "$output" == *'Daily Gain  +0.0000 $NEAR'* ]]
+        [[ "$output" == *'Annual Gain +0.00 $NEAR'* ]]
+        [[ "$output" == *'APY         0.00%'* ]]
+        [[ "$(cat "$BATS_TEST_TMPDIR/receipt.calls")" == *'"receipt_id":"receipt-one"'* ]]
+    done
+}
+
+@test "missing amounts in excluded receipts do not require RPC lookups" {
+    seed_flow_history
+    export CURRENT_NATIVE=12.5
+    for pair in 'system example.near' 'pool.near example.near' 'example.near example.near'; do
+        read -r from to <<< "$pair"
+        FLOW_RESPONSE=$(flow_response 10 "$from" "$to" | jq '.txns[0].actions[0].deposit=null')
+        export FLOW_RESPONSE
+        run bash "$SCRIPT" example.near
+        [ "$status" -eq 0 ]
+        [[ "$output" == *'APY         0.00%'* ]]
+        [ ! -e "$BATS_TEST_TMPDIR/receipt.calls" ]
+    done
+}
+
+@test "unverified RPC receipt amounts cannot produce growth" {
+    seed_flow_history
+    export CURRENT_NATIVE=2.5
+    FLOW_RESPONSE=$(flow_response 10 example.near recipient.near | jq '.txns[0].actions[0].deposit=null')
+    export FLOW_RESPONSE
+    for change in '.result.receipt_id="wrong"' '.result.predecessor_id="wrong.near"' '.result.receiver_id="wrong.near"' '.result.receipt.Action.actions=[]' '.result.receipt.Action.actions[0]={FunctionCall:{deposit:"10"}}' '.result.receipt.Action.actions[0].Transfer.deposit="-1"' '.result.receipt.Action.actions[0].Transfer.deposit=null'; do
+        RECEIPT_RESPONSE=$(receipt_response | jq "$change")
+        export RECEIPT_RESPONSE
+        run bash "$SCRIPT" example.near
+        [ "$status" -eq 0 ]
+        [[ "$output" == *'APY         N/A'* ]]
+    done
+    export RECEIPT_FAILURE=1
+    run bash "$SCRIPT" example.near
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'APY         N/A'* ]]
+}
+
+@test "RPC recovery preserves action positions and avoids aggregate double counting" {
+    seed_flow_history
+    export CURRENT_NATIVE=2.5
+    FLOW_RESPONSE=$(flow_response 10 example.near recipient.near | jq '
+        .txns[0].actions_agg.deposit=999999999 |
+        .txns[0].actions=[{action:"TRANSFER",deposit:3e24},{action:"FUNCTION_CALL",deposit:null}]')
+    RECEIPT_RESPONSE=$(receipt_response | jq '
+        .result.receipt.Action.actions=[{Transfer:{deposit:"3000000000000000000000000"}},
+            {FunctionCall:{deposit:"7000000000000000000000000"}}]')
+    export FLOW_RESPONSE RECEIPT_RESPONSE
+    run bash "$SCRIPT" example.near
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'APY         0.00%'* ]]
 }
